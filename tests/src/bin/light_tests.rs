@@ -78,7 +78,8 @@ use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
 use rs_matter::sc::ExchangeInitiator as _;
-use rs_matter::transport::exchange::{Exchange, MatterBuffers};
+use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::utils::sync::blocking::Mutex;
 use rs_matter::utils::sync::Notification;
@@ -411,7 +412,7 @@ async fn group_toggle(
                 ))?
                 .data(|w| {
                     w.start_struct(&TLVTag::Context(CmdDataTag::Data as u8))?;
-                    w.end_container()
+                    Ok(w.end_container()?)
                 })?
                 .end()
         })

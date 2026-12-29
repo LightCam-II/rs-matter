@@ -29,12 +29,13 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::error::{Error, ErrorCode};
+use crate::error::TlvErrorCode;
 use crate::utils::init;
-
 use crate::TLVSequence;
 
-use super::{EitherIter, FromTLV, TLVElement, TLVSequenceIter, TLVTag, TLVWrite, ToTLV, TLV};
+use super::{
+    EitherIter, FromTLV, TLVElement, TLVSequenceIter, TLVTag, TLVWrite, TlvError, ToTLV, TLV,
+};
 
 /// A type-state that indicates that the container can be any type of container (array, list or struct).
 pub type AnyContainer = ();
@@ -53,41 +54,6 @@ pub struct ListContainer;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct StructContainer;
-
-/// What kind of TLV container a `TLVContainer` type-state stands for.
-///
-/// `FromTLV for TLVContainer` confirms the kind with it, so a typed container field of a
-/// parsed structure (a `TLVArray`, `TLVList` or `TLVStruct`) is an error at parse time when
-/// the element on the wire is another kind of container or no container at all, as it is
-/// with the checked `new` constructors.
-pub trait ContainerKind {
-    /// Confirm that `element` is a container of this kind.
-    fn confirm(element: &TLVElement<'_>) -> Result<(), Error>;
-}
-
-impl ContainerKind for AnyContainer {
-    fn confirm(element: &TLVElement<'_>) -> Result<(), Error> {
-        element.container().map(|_| ())
-    }
-}
-
-impl ContainerKind for ArrayContainer {
-    fn confirm(element: &TLVElement<'_>) -> Result<(), Error> {
-        element.array().map(|_| ())
-    }
-}
-
-impl ContainerKind for ListContainer {
-    fn confirm(element: &TLVElement<'_>) -> Result<(), Error> {
-        element.list().map(|_| ())
-    }
-}
-
-impl ContainerKind for StructContainer {
-    fn confirm(element: &TLVElement<'_>) -> Result<(), Error> {
-        element.structure().map(|_| ())
-    }
-}
 
 /// A type alias for an array TLV container.
 pub type TLVArray<'a, T> = TLVContainer<'a, T, ArrayContainer>;
@@ -108,12 +74,43 @@ pub struct TLVContainer<'a, T, C = AnyContainer> {
     _container_type: PhantomData<C>,
 }
 
+/// The kind of TLV container that a `TLVContainer` expects.
+pub trait ContainerKind {
+    /// Checks that the element is a container of this kind.
+    fn check(element: &TLVElement<'_>) -> Result<(), TlvError>;
+}
+
+impl ContainerKind for AnyContainer {
+    fn check(element: &TLVElement<'_>) -> Result<(), TlvError> {
+        element.container().map(|_| ())
+    }
+}
+
+impl ContainerKind for ArrayContainer {
+    fn check(element: &TLVElement<'_>) -> Result<(), TlvError> {
+        element.array().map(|_| ())
+    }
+}
+
+impl ContainerKind for ListContainer {
+    fn check(element: &TLVElement<'_>) -> Result<(), TlvError> {
+        element.list().map(|_| ())
+    }
+}
+
+impl ContainerKind for StructContainer {
+    fn check(element: &TLVElement<'_>) -> Result<(), TlvError> {
+        element.structure().map(|_| ())
+    }
+}
+
 impl<'a, T, C> TLVContainer<'a, T, C>
 where
     T: FromTLV<'a>,
 {
     /// Creates a new `TLVContainer` from a TLV element.
     /// The constructor does not check whether the passed slice is a valid TLV container.
+    /// If it is not, iterating over it yields one error (see `iter`).
     pub const fn new_unchecked(element: TLVElement<'a>) -> Self {
         Self {
             element,
@@ -128,15 +125,12 @@ where
 
     /// Returns an iterator over the elements of the container.
     ///
-    /// A `TLVContainer` can hold an element that is not a container: `new_unchecked` takes
-    /// anything, and `new` and `FromTLV` take an empty element as it is. An empty element is
-    /// what a structure's field is when the field is missing on the wire, and an optional
-    /// field never gets this far (`Option` and `Nullable` turn it into "absent" first), so
-    /// here it means a mandatory container was left out. In all of these the iterator yields
-    /// the error once and ends. It does not panic, because the bytes usually come from a peer
-    /// or from storage, and it does not pass a missing container off as an empty one, because
-    /// a caller that loops over the items and finds none would take that for "nothing to
-    /// report" (a write response without its status list read as a successful write).
+    /// If the element is not a container, the iterator yields the error once and ends. That
+    /// includes an empty element, which `new` and `FromTLV` accept: it is what a field
+    /// missing on the wire looks like, and as `Option` and `Nullable` handle the optional
+    /// fields before they get here, a mandatory container was left out. It is not the same
+    /// as a container without elements: e.g. a write response without its list of statuses
+    /// does not say that the write succeeded.
     pub fn iter(&self) -> TLVContainerIter<'a, T> {
         match self.element.container() {
             Ok(seq) => TLVContainerIter::new(seq.iter()),
@@ -145,56 +139,16 @@ where
     }
 }
 
-impl<'a, T> TLVContainer<'a, T, AnyContainer>
+impl<'a, T, C> TLVContainer<'a, T, C>
 where
     T: FromTLV<'a>,
+    C: ContainerKind,
 {
-    /// Creates a new `TLVContainer` from a TLV element that can be any container.
-    pub fn new(element: TLVElement<'a>) -> Result<Self, Error> {
+    /// Creates a new `TLVContainer` from a TLV element that is either empty or
+    /// a container of kind `C`.
+    pub fn new(element: TLVElement<'a>) -> Result<Self, TlvError> {
         if !element.is_empty() {
-            element.container()?;
-        }
-
-        Ok(Self::new_unchecked(element))
-    }
-}
-
-impl<'a, T> TLVContainer<'a, T, ArrayContainer>
-where
-    T: FromTLV<'a>,
-{
-    /// Creates a new `TLVContainer` from a TLV element that is expected to be of type array.
-    pub fn new(element: TLVElement<'a>) -> Result<Self, Error> {
-        if !element.is_empty() {
-            element.array()?;
-        }
-
-        Ok(Self::new_unchecked(element))
-    }
-}
-
-impl<'a, T> TLVContainer<'a, T, ListContainer>
-where
-    T: FromTLV<'a>,
-{
-    /// Creates a new `TLVContainer` from a TLV element that is expected to be of type list.
-    pub fn new(element: TLVElement<'a>) -> Result<Self, Error> {
-        if !element.is_empty() {
-            element.list()?;
-        }
-
-        Ok(Self::new_unchecked(element))
-    }
-}
-
-impl<'a, T> TLVContainer<'a, T, StructContainer>
-where
-    T: FromTLV<'a>,
-{
-    /// Creates a new `TLVContainer` from a TLV element that is expected to be of type struct.
-    pub fn new(element: TLVElement<'a>) -> Result<Self, Error> {
-        if !element.is_empty() {
-            element.structure()?;
+            C::check(&element)?;
         }
 
         Ok(Self::new_unchecked(element))
@@ -205,7 +159,7 @@ impl<'a, T, C> IntoIterator for TLVContainer<'a, T, C>
 where
     T: FromTLV<'a>,
 {
-    type Item = Result<T, Error>;
+    type Item = Result<T, TlvError>;
     type IntoIter = TLVContainerIter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -217,7 +171,7 @@ impl<'a, T, C> IntoIterator for &TLVContainer<'a, T, C>
 where
     T: FromTLV<'a>,
 {
-    type Item = Result<T, Error>;
+    type Item = Result<T, TlvError>;
     type IntoIter = TLVContainerIter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -275,26 +229,17 @@ where
     T: FromTLV<'a>,
     C: ContainerKind + 'a,
 {
-    /// The elements are still not materialized, but the element itself is confirmed to be a
-    /// container of kind `C` (one control byte). An empty element (the field is missing on
-    /// the wire) is taken as it is, as before: a structure whose container nobody iterates
-    /// still parses, and `iter` reports the missing container. Without the check, a structure that arrives with, say, a struct
-    /// where an array belongs was read as if it were the array.
-    fn from_tlv(element: &TLVElement<'a>) -> Result<Self, Error> {
-        if !element.is_empty() {
-            C::confirm(element)?;
-        }
-
-        Ok(Self::new_unchecked(element.clone()))
+    fn from_tlv(element: &TLVElement<'a>) -> Result<Self, TlvError> {
+        Self::new(element.clone())
     }
 }
 
 impl<T, C> ToTLV for TLVContainer<'_, T, C> {
-    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, tw: W) -> Result<(), Error> {
+    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, tw: W) -> Result<(), TlvError> {
         self.element.to_tlv(tag, tw)
     }
 
-    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, Error>> {
+    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, TlvError>> {
         self.element.tlv_iter(tag)
     }
 }
@@ -304,7 +249,7 @@ pub struct TLVContainerIter<'a, T> {
     iter: TLVSequenceIter<'a>,
     /// The element the iterator was made from is not a container: the first `next` returns
     /// this error and the iterator ends.
-    failed: Option<ErrorCode>,
+    failed: Option<TlvErrorCode>,
     _type: PhantomData<fn() -> T>,
 }
 
@@ -322,7 +267,7 @@ where
     }
 
     /// An iterator that yields `code` as its one and only item.
-    fn failed(code: ErrorCode) -> Self {
+    fn failed(code: TlvErrorCode) -> Self {
         Self {
             iter: TLVSequence(&[]).iter(),
             failed: Some(code),
@@ -330,7 +275,7 @@ where
         }
     }
 
-    pub fn try_next(&mut self) -> Option<Result<T, Error>> {
+    pub fn try_next(&mut self) -> Option<Result<T, TlvError>> {
         if let Some(code) = self.failed.take() {
             return Some(Err(code.into()));
         }
@@ -340,7 +285,7 @@ where
         Some(tlv.and_then(|tlv| T::from_tlv(&tlv)))
     }
 
-    pub fn try_next_init(&mut self) -> Option<Result<impl init::Init<T, Error> + 'a, Error>> {
+    pub fn try_next_init(&mut self) -> Option<Result<impl init::Init<T, TlvError> + 'a, TlvError>> {
         if let Some(code) = self.failed.take() {
             return Some(Err(code.into()));
         }
@@ -355,7 +300,7 @@ impl<'a, T> Iterator for TLVContainerIter<'a, T>
 where
     T: FromTLV<'a>,
 {
-    type Item = Result<T, Error>;
+    type Item = Result<T, TlvError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.try_next()
@@ -391,7 +336,7 @@ where
     }
 
     /// Returns an iterator over the elements of the array.
-    pub fn iter(&self) -> Result<TLVArrayOrSliceIter<'a, T>, Error> {
+    pub fn iter(&self) -> Result<TLVArrayOrSliceIter<'a, T>, TlvError> {
         match self {
             Self::Array(array) => Ok(TLVArrayOrSliceIter::Array(array.iter())),
             Self::Slice(slice) => Ok(TLVArrayOrSliceIter::Slice(slice.iter())),
@@ -403,7 +348,7 @@ impl<'a, T> FromTLV<'a> for TLVArrayOrSlice<'a, T>
 where
     T: FromTLV<'a>,
 {
-    fn from_tlv(element: &TLVElement<'a>) -> Result<Self, Error> {
+    fn from_tlv(element: &TLVElement<'a>) -> Result<Self, TlvError> {
         Ok(Self::new_array(TLVArray::new(element.clone())?))
     }
 }
@@ -413,14 +358,14 @@ where
     T: FromTLV<'a>,
     T: ToTLV,
 {
-    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, tw: W) -> Result<(), Error> {
+    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, tw: W) -> Result<(), TlvError> {
         match self {
             Self::Array(array) => array.to_tlv(tag, tw),
             Self::Slice(slice) => slice.to_tlv(tag, tw),
         }
     }
 
-    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, Error>> {
+    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, TlvError>> {
         match self {
             Self::Array(array) => EitherIter::First(array.tlv_iter(tag)),
             Self::Slice(slice) => EitherIter::Second(slice.tlv_iter(tag)),
@@ -438,7 +383,7 @@ impl<'a, T> Iterator for TLVArrayOrSliceIter<'a, T>
 where
     T: FromTLV<'a> + Clone,
 {
-    type Item = Result<T, Error>;
+    type Item = Result<T, TlvError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -509,7 +454,7 @@ where
 // }
 
 // impl<'a, T> ToTLV for TLVArray<'a, T> {
-//     fn to_tlv(&self, tw: &mut TLVWriter, tag_type: TagType) -> Result<(), Error> {
+//     fn to_tlv(&self, tw: &mut TLVWriter, tag_type: TagType) -> Result<(), TlvError> {
 //         tw.start_array(tag_type)?;
 //         for a in self.iter() {
 //             a.to_tlv(tw, TagType::Anonymous)?;
@@ -581,9 +526,8 @@ mod tests {
         b: u16,
     }
 
-    /// `new_unchecked` and `FromTLV` take any element, so `iter` is where a non-container
-    /// shows up. It used to panic there (`unwrap!`); the bytes usually come from a peer or
-    /// from storage (a certificate with a field of the wrong type, or without it).
+    /// `new_unchecked` takes any element, and `new` and `FromTLV` take an empty one, so `iter`
+    /// is where a non-container or a missing one shows up.
     #[test]
     fn iter_of_a_non_container_is_an_error_not_a_panic() {
         for bytes in [SCALAR, &[0xff][..], &[0x0c][..]] {
@@ -660,6 +604,20 @@ mod tests {
         // `new_unchecked` performs no validation and exposes the wrapped element as-is
         let arr = TLVArray::<u8>::new_unchecked(TLVElement::new(SCALAR));
         assert_eq!(arr.element(), &TLVElement::new(SCALAR));
+    }
+
+    #[test]
+    fn from_tlv_checks_container_type() {
+        assert!(TLVArray::<u8>::from_tlv(&TLVElement::new(ARRAY)).is_ok());
+        assert!(TLVArray::<u8>::from_tlv(&TLVElement::new(LIST)).is_err());
+        assert!(TLVArray::<u8>::from_tlv(&TLVElement::new(SCALAR)).is_err());
+        assert!(TLVList::<u8>::from_tlv(&TLVElement::new(ARRAY)).is_err());
+        assert!(TLVStruct::<u8>::from_tlv(&TLVElement::new(SCALAR)).is_err());
+        assert!(TLVContainer::<u8>::from_tlv(&TLVElement::new(STRUCT)).is_ok());
+        assert!(TLVContainer::<u8>::from_tlv(&TLVElement::new(SCALAR)).is_err());
+
+        // An empty element, as for a missing field, is accepted
+        assert!(TLVArray::<u8>::from_tlv(&TLVElement::new(&[])).is_ok());
     }
 
     #[test]
