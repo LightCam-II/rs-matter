@@ -100,8 +100,9 @@ use rs_matter_tlv as tlv;
 use rs_matter_utils as utils;
 use rs_matter_utils::error;
 
+mod buffers;
 mod case_setup;
-mod dedup;
+pub mod dedup;
 
 pub mod exchange;
 #[cfg(feature = "groups")]
@@ -115,6 +116,7 @@ pub mod proto;
 pub mod proto_hdr;
 pub mod session;
 
+pub use buffers::{MatterBuffers, UdpBuffer, DEFAULT_LARGE_BUFFER_POOL_SIZE, UDP_BUFFER_SIZE};
 pub use host::TransportHost;
 
 pub const MATTER_SOCKET_BIND_ADDR: SocketAddr =
@@ -148,6 +150,13 @@ pub const MAX_RX_PAYLOAD_SIZE: usize =
 /// minus the two packet headers (plain + protocol) and the trailing AEAD tag.
 pub const MAX_TX_PAYLOAD_SIZE: usize =
     MAX_TX_BUF_SIZE - PacketHdr::HDR_RESERVE - PacketHdr::TAIL_RESERVE;
+
+/// The maximum application payload of an outgoing (TX) packet over UDP (and BTP),
+/// i.e. the UDP packet size minus the two packet headers and the trailing AEAD tag.
+pub const MAX_TX_UDP_PAYLOAD_SIZE: usize =
+    network::MAX_TX_PACKET_SIZE - PacketHdr::HDR_RESERVE - PacketHdr::TAIL_RESERVE;
+
+const _: () = core::assert!(MAX_TX_UDP_PAYLOAD_SIZE <= MAX_TX_PAYLOAD_SIZE);
 
 /// Represents the state of the transport layer of a `Matter` instance.
 pub struct Transport {
@@ -188,9 +197,7 @@ pub struct Transport {
     /// commissioning transport.
     comm_window_changed: MultiNotification,
     /// A notification that the groups have been modified.
-    /// Unused without the `groups` feature, but kept unconditionally so the
-    /// in-place `Transport` initializer needs no feature-specific variant.
-    #[cfg_attr(not(feature = "groups"), allow(dead_code))]
+    /// Nothing waits for it without the `groups` feature.
     groups_modified: Notification,
     /// A notification that the CASE session resumption cache has been
     /// mutated and should be re-persisted by the background persist
@@ -351,7 +358,6 @@ impl Transport {
 
     /// Notify that groups have changed (keys, key maps, or membership) and
     /// multicast registrations need updating.
-    #[cfg(feature = "groups")]
     pub fn notify_groups_changed(&self) {
         self.groups_modified.notify();
     }
@@ -1389,12 +1395,23 @@ impl Transport {
         if let Some(session) = &mut session {
             packet.header.plain = Default::default();
 
-            let (peer, retransmission) = session.pre_send(exchange_index, &mut packet.header)?;
+            // A packet encoded right away is sent right away too, so it is numbered now;
+            // a queued one is sent when the TX loop sends it
+            let (peer, retransmission, numbered) = if encode {
+                let (peer, retransmission) =
+                    session.pre_send(exchange_index, &mut packet.header)?;
+
+                (peer, retransmission, true)
+            } else {
+                session.pre_send_queued(exchange_index, &mut packet.header)?
+            };
 
             packet.peer = peer;
             packet.tx_info.retransmission = retransmission;
             packet.tx_info.payload_state = TxPayloadState::NotEncoded {
                 session_id: session.id,
+                exchange_index,
+                numbered,
             };
         } else {
             if packet.header.plain.is_encrypted()
@@ -1418,7 +1435,11 @@ impl Transport {
             packet.header.proto.adjust_reliability(false, &packet.peer);
 
             packet.tx_info.retransmission = false;
-            packet.tx_info.payload_state = TxPayloadState::NotEncoded { session_id: 0 };
+            packet.tx_info.payload_state = TxPayloadState::NotEncoded {
+                session_id: 0,
+                exchange_index: None,
+                numbered: true,
+            };
         }
 
         if encode {
@@ -1728,9 +1749,22 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                 .await;
             tx.clear_on_drop(true);
 
-            if let TxPayloadState::NotEncoded { session_id } = tx.tx_info.payload_state {
+            // Number, encode and send the packet under the send lock, so that packets
+            // leave in the order of their counters (see `Session::assign_msg_ctr`)
+            let mut send = send.lock().await;
+
+            if let TxPayloadState::NotEncoded {
+                session_id,
+                exchange_index,
+                numbered,
+            } = tx.tx_info.payload_state
+            {
                 let encoded = self.transport.with_sessions(|sessions| {
                     if let Some(session) = sessions.get_for_tx(session_id) {
+                        if !numbered {
+                            session.assign_msg_ctr(exchange_index, &mut tx.header);
+                        }
+
                         self.transport
                             .encode_packet(&self.crypto, &mut tx, Some(session))?;
 
@@ -1750,7 +1784,9 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                 }
             }
 
-            Self::netw_send(send, tx.peer, &tx.buf[tx.payload_start..], false).await?;
+            Self::netw_send(&mut *send, tx.peer, &tx.buf[tx.payload_start..], false).await?;
+
+            drop(send);
 
             if !tx.tx_info.retransmission {
                 self.transport()
@@ -1908,16 +1944,29 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                     } else if !packet.peer.is_reliable()
                         && !MessageMeta::from(&packet.header.proto).is_standalone_ack()
                     {
-                        mrp_log!("\n>>RCV {}\n      => Duplicate, sending ACK", packet);
+                        // Numbered and sent under the send lock, so that the ack does not
+                        // overtake a message numbered before it (see `Session::assign_msg_ctr`)
+                        let mut send = send.lock().await;
 
-                        self.transport.with_sessions(|sessions| {
-                            // `unwrap` is safe because we know we have a session.
-                            // If we didn't have a session, the error code would've been `NoSession`
-                            //
-                            // Also, since the transport code is single threaded, and since we don't `await`
-                            // after decoding the packet, no code can the session
-                            let session =
-                                unwrap!(sessions.get_for_rx(&packet.peer, &packet.header.plain));
+                        let written = self.transport.with_sessions(|sessions| {
+                            // The session may be gone, as the lock was awaited after the
+                            // packet was decoded. Then there is nothing to acknowledge anymore
+                            let Some(session) =
+                                sessions.get_for_rx(&packet.peer, &packet.header.plain)
+                            else {
+                                return Ok(false);
+                            };
+
+                            if !session.needs_dup_ack(&packet.header) {
+                                mrp_log!(
+                                    "\n>>RCV {}\n      => Duplicate, acknowledged by our pending reply",
+                                    packet
+                                );
+
+                                return Ok(false);
+                            }
+
+                            mrp_log!("\n>>RCV {}\n      => Duplicate, sending ACK", packet);
 
                             let ack = packet.header.plain.ctr;
 
@@ -1931,16 +1980,20 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                                 None,
                                 true,
                                 |_| Ok(Some(OpCode::MRPStandAloneAck.into())),
-                            )
+                            )?;
+
+                            Ok::<_, Error>(true)
                         })?;
 
-                        Self::netw_send(
-                            send,
-                            packet.peer,
-                            &packet.buf[packet.payload_start..],
-                            true,
-                        )
-                        .await?;
+                        if written {
+                            Self::netw_send(
+                                &mut *send,
+                                packet.peer,
+                                &packet.buf[packet.payload_start..],
+                                true,
+                            )
+                            .await?;
+                        }
                     } else {
                         mrp_log!("\n>>RCV {}\n      => Duplicate, discarding", packet);
                     }
@@ -1983,7 +2036,7 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                             )?;
 
                             Self::netw_send(
-                                send,
+                                &mut *send.lock().await,
                                 packet.peer,
                                 &packet.buf[packet.payload_start..],
                                 true,
@@ -2041,12 +2094,23 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                         )
                     })?;
 
-                    Self::netw_send(send, packet.peer, &packet.buf[packet.payload_start..], true)
-                        .await?;
+                    Self::netw_send(
+                        &mut *send.lock().await,
+                        packet.peer,
+                        &packet.buf[packet.payload_start..],
+                        true,
+                    )
+                    .await?;
                 }
                 Err(e) if matches!(e.code(), ErrorCode::NoExchange) => {
                     mrp_log!(
                         "\n>>RCV {}\n      => No valid exchange found, dropping",
+                        packet
+                    );
+                }
+                Err(e) if matches!(e.code(), ErrorCode::InvalidProto) => {
+                    warn!(
+                        "\n>>RCV {}\n      => Not allowed unencrypted, dropping",
                         packet
                     );
                 }
@@ -2294,6 +2358,15 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                     session.decode_remaining(&self.crypto, &mut packet.header, pb)?;
                 set_payload(packet, payload_range);
 
+                // Only the Secure Channel messages, which set up the sessions, may come
+                // unencrypted. A vendor protocol with the same number is not Secure Channel
+                if !packet.header.plain.is_encrypted()
+                    && !MessageMeta::from(&packet.header.proto)
+                        .is_std_proto(PROTO_ID_SECURE_CHANNEL)
+                {
+                    Err(ErrorCode::InvalidProto)?;
+                }
+
                 return session.post_recv(&packet.peer, &packet.header);
             }
 
@@ -2408,8 +2481,9 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
         }
     }
 
+    /// Send a packet with the locked `send`.
     async fn netw_send<S>(
-        send: &IfMutex<S>,
+        send: &mut S,
         peer: Address,
         data: &[u8],
         system: bool,
@@ -2417,7 +2491,7 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
     where
         S: NetworkSend,
     {
-        match send.lock().await.send_to(data, peer).await {
+        match send.send_to(data, peer).await {
             Ok(_) => {
                 trace!(
                     "\n<<SND {} {}B{}: {}",
@@ -2470,6 +2544,11 @@ pub(crate) enum TxPayloadState {
     Encoded,
     NotEncoded {
         session_id: u32,
+        /// The index of the message's exchange in its session, if it has one
+        exchange_index: Option<usize>,
+        /// Whether the message has its counter already; if not, it is numbered right
+        /// before it is sent (see `Session::assign_msg_ctr`)
+        numbered: bool,
     },
 }
 
@@ -2969,7 +3048,7 @@ mod tests {
                 .unwrap();
             let exch = sess.exchanges[index].as_mut().unwrap();
 
-            exch.mrp.retrans = Some(mrp::RetransEntry::new(None, 1));
+            exch.mrp.retrans = Some(mrp::RetransEntry::new(None, Some(1)));
             exch.role.set_dropped_state();
         });
 
@@ -2983,6 +3062,102 @@ mod tests {
             tx.tx_info.payload_state,
             TxPayloadState::NotEncoded { .. }
         ));
+    }
+
+    /// Encode an unencrypted message from the ephemeral node ID `src`, as a peer sends it.
+    fn plain_rx_packet(src: u64, ctr: u32, proto_id: u16, opcode: u8) -> Packet<256> {
+        plain_rx_vendor_packet(src, ctr, None, proto_id, opcode)
+    }
+
+    /// As `plain_rx_packet`, for a protocol of the vendor `vendor_id`, if any.
+    fn plain_rx_vendor_packet(
+        src: u64,
+        ctr: u32,
+        vendor_id: Option<u16>,
+        proto_id: u16,
+        opcode: u8,
+    ) -> Packet<256> {
+        let mut buf = [0; 256];
+        let mut wb = WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
+        unwrap!(wb.append(&[0x15, 0x18]));
+
+        let mut hdr = PacketHdr::new();
+        hdr.plain.ctr = ctr;
+        hdr.plain.set_src_nodeid(Some(src));
+        hdr.proto.exch_id = 1;
+        hdr.proto.proto_id = proto_id;
+        hdr.proto.proto_opcode = opcode;
+        hdr.proto.set_vendor(vendor_id);
+        hdr.proto.set_initiator();
+        unwrap!(hdr.encode(test_only_crypto(), None, src, &mut wb));
+
+        let mut packet = Packet::new();
+        unwrap!(packet.buf.extend_from_slice(wb.as_slice()));
+
+        packet
+    }
+
+    /// An unencrypted message of a protocol other than Secure Channel is dropped, also
+    /// on the unsecured session that a `PBKDFParamRequest` opened.
+    #[test]
+    fn unencrypted_non_secure_channel_message_is_dropped() {
+        const SRC: u64 = 0x1234_5678;
+
+        let host = TestHost(Transport::new(None));
+        let runner = TransportRunner::new(&host, test_only_crypto());
+
+        let mut packet = plain_rx_packet(
+            SRC,
+            1,
+            PROTO_ID_SECURE_CHANNEL,
+            OpCode::PBKDFParamRequest as u8,
+        );
+        assert!(runner.decode_packet(&mut packet).is_ok());
+
+        let mut packet = plain_rx_packet(SRC, 2, PROTO_ID_INTERACTION_MODEL, 2);
+        assert_eq!(
+            runner.decode_packet(&mut packet).unwrap_err().code(),
+            ErrorCode::InvalidProto
+        );
+
+        // Secure Channel messages on the same session are still accepted
+        let mut packet = plain_rx_packet(SRC, 3, PROTO_ID_SECURE_CHANNEL, OpCode::PASEPake1 as u8);
+        assert!(runner.decode_packet(&mut packet).is_ok());
+
+        // A vendor protocol is not Secure Channel, also when it has the same number
+        for (ctr, proto_id) in [(4, PROTO_ID_SECURE_CHANNEL), (5, 0x10)] {
+            let mut packet =
+                plain_rx_vendor_packet(SRC, ctr, Some(0xfff1), proto_id, OpCode::PASEPake1 as u8);
+            assert_eq!(
+                runner.decode_packet(&mut packet).unwrap_err().code(),
+                ErrorCode::InvalidProto
+            );
+        }
+    }
+
+    /// A vendor protocol message numbered like a `PBKDFParamRequest` or a `CASESigma1`
+    /// does not open an unsecured session.
+    #[test]
+    fn unencrypted_vendor_message_opens_no_session() {
+        let host = TestHost(Transport::new(None));
+        let runner = TransportRunner::new(&host, test_only_crypto());
+
+        for opcode in [OpCode::PBKDFParamRequest, OpCode::CASESigma1] {
+            let mut packet = plain_rx_vendor_packet(
+                0x1234_5678,
+                1,
+                Some(0xfff1),
+                PROTO_ID_SECURE_CHANNEL,
+                opcode as u8,
+            );
+            assert_eq!(
+                runner.decode_packet(&mut packet).unwrap_err().code(),
+                ErrorCode::NoSession
+            );
+        }
+
+        host.0
+            .with_sessions(|sessions| assert!(sessions.iter().next().is_none()));
     }
 
     /// A node with nothing but its transport.

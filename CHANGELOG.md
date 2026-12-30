@@ -5,7 +5,72 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.1] - 2026-11-29
+* Fix: when the subscription table is full, a new subscription takes the place of the oldest one of a fabric with at least two more subscriptions than its own (#696)
+* Fix: a subscriber replacing its subscriptions over a new session aborts a report to it still in flight over the old one, which held back all other reports (#696)
+* Fix: without the `groups` feature, Group Key Management keeps one group key set besides the IPK and one group key map entry per fabric (#696)
+  * Fix: a whole GroupKeyMap write is limited by `MaxGroupsPerFabric`, not `MaxGroupKeysPerFabric`
+
+## [0.5.0] - 2026-11-27
+* Breaking: the `mbedtls` feature uses `mbedtls-rs-sys` 0.4
+* All crypto backends now use a template based CSR logic that is crypto-independent (#693)
+* Breaking: the `rustcrypto` and `mbedtls` features no longer enable `alloc`, and `openssl` enables `std` instead. Enable `alloc` to keep the large CASE buffers on the heap (#693)
+* Fix: `rs-matter-stack` keeps 3 subscriptions per fabric by default, the minimum of the spec, rather than 3 in total (#691)
+  * New: features `max-subscriptions-64` (`rs-matter-stack`) and `stack-max-subscriptions-64` (`rs-matter`)
+* Fix: Basic Information, General and Software Diagnostics, Thread and Wi-Fi Network Diagnostics, Time Synchronization and Power Source declare only the events they emit (#691)
+  * New: `sw_diag::Options::SOFTWARE_FAULT` (`sw_diag(software_fault)`), for an application that emits `SoftwareFault`
+* Fix: deviations from the spec found with the Matter Test Harness (#690)
+  * Fix: a Network Commissioning command that sets the `Breadcrumb` reports the change of the General Commissioning attribute
+  * Fix: `OpenCommissioningWindow` and `OpenBasicCommissioningWindow` fail with `Busy` while the fail-safe is armed
+  * Fix: `ScanNetworks` ignores the SSID on Thread, takes an empty SSID on Wi-Fi as an undirected scan, and always sends its results list, even an empty one
+  * Fix: `RemoveFabric` drops a trusted root staged by `AddTrustedRootCertificate` that no operational certificate uses
+  * Fix: a fail-safe context ends `MaxCumulativeFailsafeSeconds` after it was created, however often it is re-armed. New: `FailSafe::set_max_cumulative_secs`
+  * Fix: the Access Control cluster declares only the events it emits
+  * Fix: the operational mDNS record carries the `DUMMY` TXT key only when it would otherwise be empty
+  * Breaking: `DEFAULT_MAX_PATHS_PER_INVOKE` is 1 again: more needs the General Diagnostics `DMTEST` feature and chunked Invoke responses, which rs-matter does not have yet
+* Fix: Push AV Stream Transport and Scenes reject options and extension field sets with a string that is not valid UTF-8, rather than storing them and sending them back (#690)
+* Fix: PASE and CASE acknowledge the peer's message before their crypto, so that the peer does not retransmit it while a slow MCU computes the reply (#688)
+  * New: `Exchange::flush`
+* New: fuzz targets in `fuzz/` for the parsers, the transports and whole nodes fed with messages, which CI runs for a minute each, and for ten minutes nightly (#689)
+* Fix: with more than 64 instances of a service on the network, the Avahi mDNS backend stalled its D-Bus connection, and every later resolve and browse failed until a restart (#687)
+  * Fix: an Avahi browser is freed also when setting it up fails
+* Fix: with non-concurrent commissioning, `rs-matter-stack` goes back to BLE when the commissioning fails after the handover (the fail-safe expires), and a failed network connect after the handover no longer ends the stack (#686)
+  * New: `Options::comm_policy`, the `CommPolicy` of the run methods, e.g. to open a commissioning window once the last fabric is removed
+  * Breaking: `RunOptions` has a `CommPolicy` type, which `into_parts` returns
+* Fix: `invoke_cmd`, and the generated client methods for commands without a response, return the command's status as an error rather than `Ok` (#685)
+* Fix: messages get their counter when sent, not when queued, so they leave in counter order (a standalone ack overtook a slow Sigma2, failing CASE) (#684)
+  * Fix: no standalone ack for a duplicate while our reply, which acknowledged it, waits to be retransmitted
+  * Fix: as with CHIP and matter.js, a unicast window starts empty and is cleared by a jump past it; it holds 32 counters, as the spec says
+  * Breaking: `ReliableMessage::pre_send` and `ExchangeState::pre_send` take an `Option` counter; `RetransEntry::get_msg_ctr` returns an `Option`
+* Fix: `ScanNetworks` reports only the scan results that fit in its response, rather than failing when there are more. `NetCtl::scan` should report the strongest networks first (#683)
+  * New: `TLVBuilderParent` is implemented for `&mut T`
+* New: `Matter::remove_fabric`, which removes a fabric as the `RemoveFabric` command does, for a node that removes one by itself, such as when its user asks for it on the node's own user interface; the `RemoveFabric` handler uses it too (#681)
+* Breaking: `rs-matter-tlv` reports the crate-local `TlvError` rather than the global `Error`, including in `FromTLV`, `ToTLV`, `TLVWrite` and `TLVBuilder`. It converts to `Error`, so `?` into a `Result<_, Error>` still compiles. The second step of the error refactor (#679)
+  * Breaking: code that returns the result of a TLV call where a `Result<_, Error>` is expected converts it, e.g. `Ok(tw.end_container()?)` in the closures given to `data` and `emit_event`, or `Ok(builder.set(value)?)` at the end of an attribute read
+  * `TLVWrite::str_cb`, `TLVWrite::utf8_cb` and the `with*` methods of the TLV builders are generic over the error of their closure
+  * With `alloc` and `backtrace`, an error converted into `Error` is kept as its source unless backtraces are disabled at run time, and `Debug` prints the code and the backtrace of both
+* New: with a `large-buffers-*` feature, `MatterBuffers` holds a few large buffers next to the UDP-sized ones, and only TCP exchanges take a large one: for their reports and invoke responses, and for a request larger than a UDP message (#678)
+  * Breaking: the Interaction Model and the BDX handlers take a `ByteBuffers` pool, which hands out buffers of the length asked for, rather than a `Buffers<IMBuffer>`; `ChainedBuffers` makes one pool of two
+  * Breaking: `MatterBuffers<N, NL>` moved from `transport::exchange` to the root of `transport`, and is a struct of `N` UDP-sized buffers (`UdpBuffer`) and, with a `large-buffers-*` feature, `NL` large ones (`DEFAULT_LARGE_BUFFER_POOL_SIZE`, 2, by default), rather than an alias of `PooledBuffers`
+  * New: the `max-large-im-buffers-*` features of `rs-matter-stack` (`stack-max-large-im-buffers-*` in `rs-matter`), the number of its large IM buffers; 2 by default
+  * The OTA provider and the Diagnostic Logs handler take buffers as large as their largest BDX block, UDP-sized except over TCP. New: `BdxDownloadResponder::max_block_size` and `max_tx_block_size`
+* Fix: a subscription keeps its request in a buffer of its own, of `SUBSCRIPTION_BUFFER_SIZE` (256 bytes), rather than in one of the IM buffers for its whole life. A larger request is kept without its data version filters, which only matter for the priming report (#677)
+  * Fix: the priming report of a larger request honours its data version filters too, as it reads the request as received rather than the kept copy
+  * Fix: a subscription report which finds no free buffer is retried later, like any other failed report, rather than dropping the subscription
+  * New: a command with the Large Message quality (`CaptureSnapshot`, the WebRTC, Push AV and TLS commands) is answered `INVALID_TRANSPORT_TYPE` over a session that does not carry large messages; `Access::LARGE_MESSAGE` marks such commands
+  * Breaking: `expand_invoke` takes whether the session carries large messages
+  * The default `CapabilityMinima::subscribe_paths_supported` is `SUBSCRIBE_PATHS_SUPPORTED` (5 rather than 3): the paths that fit in `SUBSCRIPTION_BUFFER_SIZE` at their largest encoding
+  * New: `SubscribeReq::split_dataver_filters`, `SubscribeReq::MAX_PATH_LEN` and `SubscribeReq::MAX_FIXED_LEN`
+  * `DEFAULT_BUFFER_POOL_SIZE`, the default size of `MatterBuffers`, is 9 rather than 10, and `rs-matter-stack` without a `max-im-buffers-*` feature has two IM buffers for each responder and one more (9 by default) rather than 10
+* Fix: `TcpNetwork` resets a TCP connection whose peer does not acknowledge the close within `TcpConfig::close_timeout` (2 s by default). Before, a silent peer could keep a slot, or the listener, waiting forever (#676)
+  * New: `TcpNetworkSocket::abort`, which resets the stream; the default does nothing
+* Fix: when a server answers a read, a subscribe, a write or the next invoke chunk with a `StatusResponse`, the IM client returns its status (e.g. `ResourceExhausted` for a subscription it has no room for), rather than `InvalidOpcode` (#675)
+* Fix: an exchange waiting for its peer's answer times out even while other sessions of the node keep being removed. Each removal restarted the timeout, so a subscription report whose `StatusResponse` was lost could hold up all reporting for good (#674)
+* Fix: a stack without TCP no longer carries the code that chains TCP with UDP, and `Bump` keeps one copy of its allocation code for all types, which saves 3 to 5 KB of flash on thumbv6m and thumbv7em (#672)
+  * New: `NoTcpNetwork`, which `NoTcp` binds to, and the provided methods `NetTcp::chain_send` and `NetTcp::chain_recv` (#672)
+* Fix: with a `large-buffers-*` feature, IM reports and BDX blocks over UDP and BTP stay within the UDP packet size; only TCP exchanges send larger messages (#673)
+  * Fix: TCP messages stay within the `MAX_TCP_MESSAGE_SIZE` the peer advertised, or 64000 bytes if it advertised none
+  * New: `Exchange::max_tx_payload_size`, the largest payload of one message on an exchange
 * Fix: a BTP peripheral starts a new session on every handshake request, so that a central can unsubscribe from `C2` and start a new session over the same connection (#670)
 * Fix: a bad segment closes a BTP peripheral's session, rather than failing the GATT peripheral and with it the stack (#670)
 * Fix: a BTP central skips a data segment that comes before the handshake response, which BlueZ hands over as the last value of an earlier session (#670)

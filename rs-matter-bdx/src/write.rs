@@ -266,8 +266,8 @@ impl<'a> BdxUploadInitiator<'a> for Exchange<'a> {
             return Err(ErrorCode::Invalid.into());
         }
 
-        // We can never send a block larger than our staging buffer or our TX buffer.
-        let pmbs = buf.len().min(MAX_TX_BLOCK_SIZE as usize) as u16;
+        // We can never send a block larger than our staging buffer or one message.
+        let pmbs = buf.len().min(max_tx_block_size(&self)? as usize) as u16;
         send_init(&mut self, OpCode::SendInit, pmbs, offset, file_designator).await?;
 
         match recv_accept(&mut self, false).await? {
@@ -278,7 +278,8 @@ impl<'a> BdxUploadInitiator<'a> for Exchange<'a> {
                 } else {
                     Drive::Follower
                 };
-                Ok(BdxWriter::new(self, drive, buf, mbs))
+                // The receiver may only lower the block size we proposed.
+                Ok(BdxWriter::new(self, drive, buf, mbs.min(pmbs)))
             }
             None => abort(&mut self, BdxStatus::TransferMethodNotSupported).await,
         }
@@ -325,6 +326,15 @@ impl<'a> BdxDownloadResponder<'a> {
         self.start_offset
     }
 
+    /// The largest block of this transfer: the one the receiver asked for, bounded by
+    /// what one message of the exchange carries. A [`reply`](Self::reply) staging
+    /// buffer of this length holds every block.
+    pub fn max_block_size(&self) -> Result<usize, Error> {
+        Ok(self
+            .max_block_size
+            .clamp(1, max_tx_block_size(&self.exchange)?.max(1)) as usize)
+    }
+
     /// Accept the transfer and start sending, staging blocks in the (non-empty)
     /// caller-provided buffer `buf` (its length bounds the block size). `length`
     /// advertises a definite transfer length (enabling the receiver's progress
@@ -353,8 +363,8 @@ impl<'a> BdxDownloadResponder<'a> {
             return abort(&mut self.exchange, BdxStatus::TransferMethodNotSupported).await;
         };
 
-        // Cap the receiver's proposed block size by our staging buffer and TX buffer.
-        let cap = buf.len().min(MAX_TX_BLOCK_SIZE as usize) as u16;
+        // Cap the receiver's proposed block size by our staging buffer and one message.
+        let cap = buf.len().min(max_tx_block_size(&self.exchange)? as usize) as u16;
         let mbs = self.max_block_size.clamp(1, cap);
 
         self.exchange.rx_done()?;

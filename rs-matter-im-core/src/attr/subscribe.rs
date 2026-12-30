@@ -18,7 +18,7 @@
 use core::fmt;
 
 use crate::error::Error;
-use crate::tlv::{FromTLV, TLVArray, TLVElement, TagType, ToTLV};
+use crate::tlv::{FromTLV, TLVArray, TLVElement, TLVSequence, TagType, ToTLV};
 use crate::utils::storage::WriteBuf;
 use crate::{AttrPath, DataVersionFilter, EventFilter, EventPath, IM_REVISION};
 
@@ -30,6 +30,14 @@ use crate::{AttrPath, DataVersionFilter, EventFilter, EventPath, IM_REVISION};
 pub struct SubscribeReq<'a>(TLVElement<'a>);
 
 impl<'a> SubscribeReq<'a> {
+    /// The largest encoding of one path of a subscription request: an `AttributePathIB`
+    /// with all of its fields. An `EventPathIB` takes at most 30 bytes.
+    pub const MAX_PATH_LEN: usize = 40;
+
+    /// The largest encoding of a subscription request without its paths and its data
+    /// version filters, and with one event filter.
+    pub const MAX_FIXED_LEN: usize = 48;
+
     /// Create a new `SubscribeReq` from a `TLVElement`.
     pub const fn new(element: TLVElement<'a>) -> Self {
         Self(element)
@@ -37,42 +45,63 @@ impl<'a> SubscribeReq<'a> {
 
     /// Return `Ok(true)` if this subscription request should keep existing subscriptions.
     pub fn keep_subs(&self) -> Result<bool, Error> {
-        self.0.r#struct()?.find_ctx(0)?.bool()
+        Ok(self.0.r#struct()?.find_ctx(0)?.bool()?)
     }
 
     /// Return the minimum interval floor for this subscription request.
     pub fn min_int_floor(&self) -> Result<u16, Error> {
-        self.0.r#struct()?.find_ctx(1)?.u16()
+        Ok(self.0.r#struct()?.find_ctx(1)?.u16()?)
     }
 
     /// Return the maximum interval ceiling for this subscription request.
     pub fn max_int_ceil(&self) -> Result<u16, Error> {
-        self.0.r#struct()?.find_ctx(2)?.u16()
+        Ok(self.0.r#struct()?.find_ctx(2)?.u16()?)
     }
 
     /// Return the attribute requests in this subscription request, if any.
     pub fn attr_requests(&self) -> Result<Option<TLVArray<'a, AttrPath>>, Error> {
-        Option::from_tlv(&self.0.r#struct()?.find_ctx(3)?)
+        Ok(Option::from_tlv(&self.0.r#struct()?.find_ctx(3)?)?)
     }
 
     /// Return the event requests in this subscription request, if any.
     pub fn event_requests(&self) -> Result<Option<TLVArray<'a, EventPath>>, Error> {
-        Option::from_tlv(&self.0.r#struct()?.find_ctx(4)?)
+        Ok(Option::from_tlv(&self.0.r#struct()?.find_ctx(4)?)?)
     }
 
     /// Return the event filters in this subscription request, if any.
     pub fn event_filters(&self) -> Result<Option<TLVArray<'a, EventFilter>>, Error> {
-        Option::from_tlv(&self.0.r#struct()?.find_ctx(5)?)
+        Ok(Option::from_tlv(&self.0.r#struct()?.find_ctx(5)?)?)
     }
 
     /// Return `Ok(true)` if this subscription request is fabric-filtered.
     pub fn fabric_filtered(&self) -> Result<bool, Error> {
-        self.0.r#struct()?.find_ctx(7)?.bool()
+        Ok(self.0.r#struct()?.find_ctx(7)?.bool()?)
     }
 
     /// Return the data version filters in this subscription request, if any.
     pub fn dataver_filters(&self) -> Result<Option<TLVArray<'a, DataVersionFilter>>, Error> {
-        Option::from_tlv(&self.0.r#struct()?.find_ctx(8)?)
+        Ok(Option::from_tlv(&self.0.r#struct()?.find_ctx(8)?)?)
+    }
+
+    /// Split the TLV of this subscription request around its data version filters:
+    /// the bytes before and after them, which together are the request without them.
+    pub fn split_dataver_filters(&self) -> Result<(&'a [u8], &'a [u8]), Error> {
+        let raw = self.0.raw_data();
+        let filters = self
+            .0
+            .r#struct()?
+            .find_ctx(SubscribeReqTag::DataVersionFilters as _)?
+            .raw_data();
+
+        if filters.is_empty() {
+            return Ok((raw, &[]));
+        }
+
+        // The filters run to the end of the request, like each element read from it
+        let start = raw.len() - filters.len();
+        let end = start + TLVSequence(filters).container_len()?;
+
+        Ok((&raw[..start], &raw[end..]))
     }
 }
 

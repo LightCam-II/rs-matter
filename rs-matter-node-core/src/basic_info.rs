@@ -23,6 +23,7 @@ use core::str::FromStr;
 
 use crate::dm::{AttrId, ClusterId};
 use crate::error::Error;
+use crate::im::SubscribeReq;
 use crate::persist::{KvBlobStore, KvBlobStoreAccess, Persist, BASIC_INFO_KEY};
 use crate::session::CASE_SESSIONS_PER_FABRIC;
 use crate::tlv::{FromTLV, Nullable, TLVElement, ToTLV};
@@ -47,9 +48,11 @@ pub const DEFAULT_DATA_MODEL_REVISION: u16 = 21;
 
 /// The default maximum number of paths that can be included in an Invoke request
 ///
-/// Set to 5, which is enough to support typical batched invokes while
-/// keeping the in-memory CommandRef tracking buffer in `dm::invoke()` small.
-pub const DEFAULT_MAX_PATHS_PER_INVOKE: u16 = 5;
+/// Set to 1, the minimum. A node that accepts more has to support the
+/// General Diagnostics `DMTEST` feature, and the responses to a batch can
+/// then outgrow one message, which needs chunked Invoke responses. rs-matter
+/// has neither yet.
+pub const DEFAULT_MAX_PATHS_PER_INVOKE: u16 = 1;
 
 /// The default for [`BasicInfoConfig::min_subscription_max_interval_secs`].
 pub const DEFAULT_MIN_SUBSCRIPTION_MAX_INTERVAL_SECS: u16 = 40;
@@ -340,8 +343,19 @@ const SIMULTANEOUS_INVOCATIONS_SUPPORTED: u16 = 1;
 const SIMULTANEOUS_WRITES_SUPPORTED: u16 = 1;
 /// Constraint is `9 to 10000`; see Core spec 2.11.2.1 "Read Interaction Limits".
 const READ_PATHS_SUPPORTED: u16 = 9;
-/// Constraint is `3 to 10000`; see Core spec 2.11.2.2 "Subscribe Interaction Limits".
-const SUBSCRIBE_PATHS_SUPPORTED: u16 = 3;
+
+/// The size of the buffer which keeps the request of a subscription.
+///
+/// A larger request is kept without its data version filters, which only matter
+/// for the priming report.
+pub const SUBSCRIPTION_BUFFER_SIZE: usize = 256;
+
+/// The default `SubscribePathsSupported` of the Basic Information cluster: the paths which
+/// fit in [`SUBSCRIPTION_BUFFER_SIZE`] at their largest encoding. Constraint is `3 to 10000`.
+pub const SUBSCRIBE_PATHS_SUPPORTED: u16 =
+    ((SUBSCRIPTION_BUFFER_SIZE - SubscribeReq::MAX_FIXED_LEN) / SubscribeReq::MAX_PATH_LEN) as u16;
+
+const _: () = ::core::assert!(SUBSCRIBE_PATHS_SUPPORTED >= 3);
 
 impl CapabilityMinima {
     /// Create a default instance of `CapabilityMinima`, with the CASE sessions

@@ -15,8 +15,7 @@
  *    limitations under the License.
  */
 
-use crate::error::{Error, ErrorCode};
-use crate::tlv::{FromTLV, TLVElement, TLVTag, TLVWrite, ToTLV, TLV};
+use crate::tlv::{FromTLV, TLVElement, TLVTag, TLVWrite, TlvError, TlvErrorCode, ToTLV, TLV};
 use crate::utils::bitflags::bitflags;
 
 bitflags! {
@@ -76,20 +75,20 @@ impl Privilege {
 }
 
 impl FromTLV<'_> for Privilege {
-    fn from_tlv(t: &TLVElement) -> Result<Self, Error>
+    fn from_tlv(t: &TLVElement) -> Result<Self, TlvError>
     where
         Self: Sized,
     {
-        Self::from_acl_value(t.u8()?).ok_or(ErrorCode::Invalid.into())
+        Self::from_acl_value(t.u8()?).ok_or(TlvErrorCode::InvalidValue.into())
     }
 }
 
 impl ToTLV for Privilege {
-    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, mut tw: W) -> Result<(), Error> {
+    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, mut tw: W) -> Result<(), TlvError> {
         tw.u8(tag, self.to_acl_value())
     }
 
-    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, Error>> {
+    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, TlvError>> {
         TLV::u8(tag, self.to_acl_value()).into_tlv_iter()
     }
 }
@@ -110,6 +109,9 @@ bitflags! {
         const FAB_SCOPED = 0x0040;
         const FAB_SENSITIVE = 0x0080;
         const TIMED_ONLY = 0x0100;
+        /// A command with the Large Message quality, which only a session over a
+        /// transport that carries large messages (TCP) may invoke
+        const LARGE_MESSAGE = 0x0200;
 
         const READ_PRIVILEGE_MASK = Self::NEED_VIEW.bits() | Self::NEED_MANAGE.bits() | Self::NEED_OPERATE.bits() | Self::NEED_ADMIN.bits();
         const WRITE_PRIVILEGE_MASK = Self::NEED_MANAGE.bits() | Self::NEED_OPERATE.bits() | Self::NEED_ADMIN.bits();

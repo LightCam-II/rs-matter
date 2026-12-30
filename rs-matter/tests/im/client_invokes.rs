@@ -56,7 +56,7 @@ fn test_client_invoke_sender_non_chunked() {
                                 // EchoReq body: anonymous TLV u8 retagged at
                                 // CmdDataTag::Data — same on-wire form as the
                                 // existing invoke test (`[0x04, 5u8]`).
-                                w.u8(&TLVTag::Context(CmdDataTag::Data as u8), 5)
+                                Ok(w.u8(&TLVTag::Context(CmdDataTag::Data as u8), 5)?)
                             })?
                             .end()? // close CmdData entry
                             .end()? // close InvokeRequests array
@@ -106,16 +106,14 @@ fn test_client_invoke_sender_non_chunked() {
     .unwrap()
 }
 
-/// LIC-2063. A command with no response data (On) that the peer refuses: here the peer has no
-/// access-list entry for us, so it answers with a status of `UnsupportedAccess`. The generated
-/// client used to acknowledge that answer and return `Ok`, as for a command the peer carried
-/// out; the status is now the error.
+/// A command without a response that the peer refuses, as it has no ACL entry for us:
+/// the status of the command (`UnsupportedAccess`) is the error.
 #[test]
-fn test_client_no_data_command_refused_is_an_error() {
+fn test_client_no_data_command_refused() {
     init_env_logger();
 
     let im = new_default_runner();
-    // no `add_default_acl()`: the peer refuses us
+    // No `add_default_acl()`
     let handler = im.handler();
 
     block_on(
@@ -125,7 +123,7 @@ fn test_client_no_data_command_refused_is_an_error() {
                 .on_off()
                 .on(1)
                 .await
-                .expect_err("an On the peer refused must not be Ok");
+                .expect_err("a refused command should be an error");
             assert_eq!(err.code(), ErrorCode::UnsupportedAccess);
 
             Ok(())
@@ -135,10 +133,10 @@ fn test_client_no_data_command_refused_is_an_error() {
     .unwrap()
 }
 
-/// LIC-2063. The same for a command sent to an endpoint the peer does not have: the status
-/// (`UnsupportedEndpoint`) is the error.
+/// A command without a response to an endpoint the peer does not have: the status of
+/// the command (`UnsupportedEndpoint`, i.e. `EndpointNotFound`) is the error.
 #[test]
-fn test_client_no_data_command_to_a_missing_endpoint_is_an_error() {
+fn test_client_no_data_command_missing_endpoint() {
     init_env_logger();
 
     let im = new_default_runner();
@@ -152,7 +150,7 @@ fn test_client_no_data_command_to_a_missing_endpoint_is_an_error() {
                 .on_off()
                 .on(99)
                 .await
-                .expect_err("an On to an endpoint that is not there must not be Ok");
+                .expect_err("a command to a missing endpoint should be an error");
             assert_eq!(err.code(), ErrorCode::EndpointNotFound);
 
             Ok(())
@@ -162,11 +160,9 @@ fn test_client_no_data_command_to_a_missing_endpoint_is_an_error() {
     .unwrap()
 }
 
-/// LIC-2063, the other side: a command the peer accepts is `Ok`, as before. (The light in
-/// this harness answers the command; its state machine is not run here, so the attribute is
-/// not read back.)
+/// Commands without a response that the peer succeeds are `Ok`.
 #[test]
-fn test_client_no_data_command_accepted_is_ok() {
+fn test_client_no_data_command_succeeded() {
     init_env_logger();
 
     let im = new_default_runner();

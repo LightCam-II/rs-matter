@@ -56,6 +56,8 @@ max-group-endpoints-per-fabric-2 = ["rs-matter-node-core/max-group-endpoints-per
 max-group-endpoints-per-fabric-1 = ["rs-matter-node-core/max-group-endpoints-per-fabric-1"]
 
 # Number of subscriptions of `rs-matter-stack`.
+# Without one of these, 3 per fabric (15 with the default 5 fabrics), the minimum of the spec.
+stack-max-subscriptions-64 = ["rs-matter-stack/max-subscriptions-64"]
 stack-max-subscriptions-32 = ["rs-matter-stack/max-subscriptions-32"]
 stack-max-subscriptions-16 = ["rs-matter-stack/max-subscriptions-16"]
 stack-max-subscriptions-8 = ["rs-matter-stack/max-subscriptions-8"]
@@ -87,6 +89,14 @@ stack-max-im-buffers-7 = ["rs-matter-stack/max-im-buffers-7"]
 stack-max-im-buffers-6 = ["rs-matter-stack/max-im-buffers-6"]
 stack-max-im-buffers-5 = ["rs-matter-stack/max-im-buffers-5"]
 stack-max-im-buffers-4 = ["rs-matter-stack/max-im-buffers-4"]
+
+# Number of large IM buffers of `rs-matter-stack`, with a `large-buffers-*` feature.
+stack-max-large-im-buffers-16 = ["rs-matter-stack/max-large-im-buffers-16"]
+stack-max-large-im-buffers-8 = ["rs-matter-stack/max-large-im-buffers-8"]
+stack-max-large-im-buffers-4 = ["rs-matter-stack/max-large-im-buffers-4"]
+stack-max-large-im-buffers-3 = ["rs-matter-stack/max-large-im-buffers-3"]
+stack-max-large-im-buffers-2 = ["rs-matter-stack/max-large-im-buffers-2"]
+stack-max-large-im-buffers-1 = ["rs-matter-stack/max-large-im-buffers-1"]
 
 # Number of concurrent responders of `rs-matter-stack`.
 stack-max-responders-32 = ["rs-matter-stack/max-responders-32"]
@@ -221,14 +231,15 @@ std = ["alloc", "rs-matter-utils/std", "rs-matter-tlv/std", "rs-matter-crypto/st
 # Enable backtrace capturing (useful for debugging).
 backtrace = ["rs-matter-utils/backtrace"]
 # Enable the alloc feature for targets that support it.
-# In general, `rs-matter` does not use heap, so this feature enables only a few convenience features.
+# In general, `rs-matter` does not use heap, so this feature enables only a few convenience features,
+# and puts the large CASE buffers on the heap rather than on the stack.
 alloc = ["defmt?/alloc", "rs-matter-utils/alloc", "rs-matter-tlv/alloc", "rs-matter-crypto/alloc", "rs-matter-cert/alloc", "rs-matter-pairing/alloc", "rs-matter-im-core/alloc", "rs-matter-dm-core/alloc", "rs-matter-dm-clusters/alloc", "rs-matter-node-core/alloc", "rs-matter-transport/alloc", "rs-matter-node/alloc", "rs-matter-sc/alloc", "rs-matter-bdx/alloc", "rs-matter-im/alloc", "rs-matter-dm/alloc", "rs-matter-respond/alloc", "rs-matter-onboard/alloc", "rs-matter-stack/alloc"]
 # Crypto backend: Rust Crypto.
-rustcrypto = ["alloc", "rs-matter-crypto/rustcrypto"]
+rustcrypto = ["rs-matter-crypto/rustcrypto"]
 # Crypto backend: OpenSSL (not usable for baremetal targets, only for OS targets with OpenSSL installed).
-openssl = ["alloc", "rs-matter-crypto/openssl"]
+openssl = ["std", "rs-matter-crypto/openssl"]
 # Crypto backend: mbedTLS.
-mbedtls = ["alloc", "rs-matter-crypto/mbedtls"]
+mbedtls = ["rs-matter-crypto/mbedtls"]
 # Build `rs-matter` with support for work-stealing executors, like the default Tokio executor.
 # This is a WIP feature and not yet fully supported.
 send-sync = ["rs-matter-utils/send-sync", "rs-matter-stack/send-sync"]

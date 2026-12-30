@@ -57,14 +57,14 @@ use bitflags::bitflags;
 
 use crate::dm::endpoints::ROOT_ENDPOINT_ID;
 use crate::dm::{
-    ArrayAttributeRead, Attribute, Cluster, Command, Dataver, HandlerContext, InvokeContext,
+    ArrayAttributeRead, Attribute, Cluster, Command, Dataver, Event, HandlerContext, InvokeContext,
     LifecycleOp, Quality, ReadContext,
 };
 use crate::error::{Error, ErrorCode};
 use crate::persist::{KvBlobStore, KvBlobStoreAccess, Persist, TIME_ZONE_KEY};
 use crate::tlv::{
-    FromTLV, Nullable, NullableBuilder, TLVBuilderParent, TLVElement, TLVTag, TLVWrite, ToTLV,
-    Utf8StrBuilder, TLV,
+    FromTLV, Nullable, NullableBuilder, TLVBuilderParent, TLVElement, TLVTag, TLVWrite, TlvError,
+    ToTLV, Utf8StrBuilder, TLV,
 };
 use crate::utils::cell::RefCell;
 use crate::utils::futures::select;
@@ -356,7 +356,7 @@ impl<const TIME_ZONE_MAX: usize, const DST_OFFSET_MAX: usize>
 impl<'a, const TIME_ZONE_MAX: usize, const DST_OFFSET_MAX: usize> FromTLV<'a>
     for TimeZoneStoreData<TIME_ZONE_MAX, DST_OFFSET_MAX>
 {
-    fn from_tlv(tlv: &TLVElement<'a>) -> Result<Self, Error> {
+    fn from_tlv(tlv: &TLVElement<'a>) -> Result<Self, TlvError> {
         let tlv = tlv.structure()?;
 
         Ok(Self {
@@ -365,14 +365,14 @@ impl<'a, const TIME_ZONE_MAX: usize, const DST_OFFSET_MAX: usize> FromTLV<'a>
         })
     }
 
-    fn init_from_tlv(tlv: TLVElement<'a>) -> impl Init<Self, Error> {
+    fn init_from_tlv(tlv: TLVElement<'a>) -> impl Init<Self, TlvError> {
         into_init(move || {
             let seq = tlv.structure()?;
 
             let init = try_init!(Self {
                 time_zone <- Vec::<TimeZoneOwned, TIME_ZONE_MAX>::init_from_tlv(seq.ctx(0)?),
                 dst_offset <- Vec::<DSTOffsetEntry, DST_OFFSET_MAX>::init_from_tlv(seq.ctx(1)?),
-            }? Error);
+            }? TlvError);
 
             Ok(init)
         })
@@ -382,7 +382,7 @@ impl<'a, const TIME_ZONE_MAX: usize, const DST_OFFSET_MAX: usize> FromTLV<'a>
 impl<const TIME_ZONE_MAX: usize, const DST_OFFSET_MAX: usize> ToTLV
     for TimeZoneStoreData<TIME_ZONE_MAX, DST_OFFSET_MAX>
 {
-    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, mut tw: W) -> Result<(), Error> {
+    fn to_tlv<W: TLVWrite>(&self, tag: &TLVTag, mut tw: W) -> Result<(), TlvError> {
         tw.start_struct(tag)?;
 
         self.time_zone.to_tlv(&TLVTag::Context(0), &mut tw)?;
@@ -391,7 +391,7 @@ impl<const TIME_ZONE_MAX: usize, const DST_OFFSET_MAX: usize> ToTLV
         tw.end_container()
     }
 
-    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, Error>> {
+    fn tlv_iter(&self, tag: TLVTag) -> impl Iterator<Item = Result<TLV<'_>, TlvError>> {
         use crate::tlv::TLVIter;
 
         core::iter::empty()
@@ -977,6 +977,26 @@ const fn time_sync_attrs<const OPTS: u8>(attr: &Attribute, _: u16, _: u32) -> bo
     false
 }
 
+const fn time_sync_events<const OPTS: u8>(event: &Event, _: u16, _: u32) -> bool {
+    use EventId as E;
+
+    let opts = Options::from_bits_truncate(OPTS);
+
+    if event.id == E::TimeFailure as u32 {
+        return true;
+    }
+
+    if opts.contains(Options::TIME_ZONE)
+        && (event.id == E::DSTTableEmpty as u32
+            || event.id == E::DSTStatus as u32
+            || event.id == E::TimeZoneStatus as u32)
+    {
+        return true;
+    }
+
+    opts.contains(Options::TIME_SYNC_CLIENT) && event.id == E::MissingTrustedTimeSource as u32
+}
+
 const fn time_sync_cmds<const OPTS: u8>(cmd: &Command, _: u16, _: u32) -> bool {
     use CommandId as C;
 
@@ -1038,6 +1058,7 @@ pub const fn cluster<const OPTS: u8>() -> Cluster<'static> {
         feature_map: features,
         with_attrs: time_sync_attrs::<OPTS>,
         with_cmds: time_sync_cmds::<OPTS>,
+        with_events: time_sync_events::<OPTS>,
         ..FULL_CLUSTER
     }
 }
@@ -1314,7 +1335,7 @@ impl ClusterHandler for TimeSyncHandler<'_> {
                 .node_id(tts.node_id)?
                 .endpoint(tts.endpoint)?
                 .end(),
-            None => builder.null(),
+            None => builder.null().map_err(Into::into),
         }
     }
 
@@ -1329,8 +1350,8 @@ impl ClusterHandler for TimeSyncHandler<'_> {
             .default_ntp()?
             .into_option()
         {
-            Some(s) => builder.non_null()?.set(s),
-            None => builder.null(),
+            Some(s) => builder.non_null()?.set(s).map_err(Into::into),
+            None => builder.null().map_err(Into::into),
         }
     }
 

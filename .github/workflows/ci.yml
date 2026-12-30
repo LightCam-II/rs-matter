@@ -81,7 +81,7 @@ jobs:
       # The steps of `rs-matter` lint the `rs-matter-*` crates too, as they are its path dependencies.
       - name: Clippy - Optional features
         if: matrix.features == 'os' && matrix.crypto-backend == 'rustcrypto'
-        run: cd rs-matter; cargo clippy --all-targets --no-default-features --features ${{matrix.crypto-backend}},${{matrix.features}},async-io,log,groups,case-resumption,persistent-subscriptions,ota-dcl,zbus,bluer,qr-scan,pics,backtrace,log-tlv-payload,log-mrp,large-buffers,max-group-keys-per-fabric-2,max-groups-per-fabric-4 -- -Dwarnings
+        run: cd rs-matter; cargo clippy --all-targets --no-default-features --features ${{matrix.crypto-backend}},${{matrix.features}},async-io,log,groups,case-resumption,persistent-subscriptions,ota-dcl,zbus,bluer,qr-scan,pics,backtrace,log-tlv-payload,log-mrp,large-buffers,stack-max-large-im-buffers-4,max-group-keys-per-fabric-2,max-groups-per-fabric-4 -- -Dwarnings
 
       # The features that do not go with the others: one mDNS backend at a time, and a CASE responder without an initiator
       - name: Clippy - Exclusive features
@@ -149,7 +149,12 @@ jobs:
 
       - name: Test - Large Buffers
         if: matrix.features == 'os' && matrix.crypto-backend == 'rustcrypto'
-        run: cd rs-matter; cargo test --features async-io,large-buffers --test commissioning
+        run: |
+          cd rs-matter
+          cargo test --features async-io,large-buffers --test commissioning
+          # 4 KB, as these tests keep their `Matter` on the stack
+          cargo test --features async-io,large-buffers-4096 --test im_tests --test bdx --test diag_logs
+          cargo test -p rs-matter-transport --lib --features large-buffers-4096
 
       - name: Examples - WebRTC Camera
         if: matrix.features == 'os' && matrix.crypto-backend == 'rustcrypto'
@@ -180,7 +185,7 @@ jobs:
       # As on Linux, without `zbus` and `bluer`, which are Linux-only
       - name: Clippy - Optional features
         working-directory: rs-matter
-        run: cargo clippy --all-targets --no-default-features --features rustcrypto,os,async-io,log,groups,case-resumption,persistent-subscriptions,ota-dcl,qr-scan,pics,backtrace,log-tlv-payload,log-mrp,large-buffers,max-group-keys-per-fabric-2,max-groups-per-fabric-4 -- -Dwarnings
+        run: cargo clippy --all-targets --no-default-features --features rustcrypto,os,async-io,log,groups,case-resumption,persistent-subscriptions,ota-dcl,qr-scan,pics,backtrace,log-tlv-payload,log-mrp,large-buffers,stack-max-large-im-buffers-4,max-group-keys-per-fabric-2,max-groups-per-fabric-4 -- -Dwarnings
 
       - name: Clippy - Send Sync
         working-directory: rs-matter
@@ -223,3 +228,110 @@ jobs:
           cargo miri test --lib -p rs-matter-bdx -p rs-matter-pairing
           cargo miri test --lib -p rs-matter-node --features groups
           cargo miri test --lib -p rs-matter-cert -- der_utils::
+
+  fuzz:
+    # Runs each fuzz target in `fuzz` for a minute, and for ten minutes in the nightly run,
+    # which also runs the targets that use the crypto backend with MbedTLS and OpenSSL.
+    # A crash fails the job, which then prints the panic or the report of libFuzzer and
+    # uploads the inputs that crashed the targets as the `fuzz-artifacts` artifact.
+    runs-on: ubuntu-latest
+
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
+
+    steps:
+      - name: Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Seed generator
+        # It shares the harness of the `node` target, so check that it still builds
+        run: cargo check --manifest-path fuzz/seedgen/Cargo.toml
+
+      # The nightly run goes on from the corpus of the previous ones. The other runs start
+      # from the seeds only, so that their time does not grow with the corpus.
+      - name: Restore corpus
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      # The prebuilt cargo-fuzz is a musl binary, which builds the targets for musl unless
+      # told otherwise, and the toolchain has no musl target
+      - name: Fuzz
+        run: |
+          failed=0
+          for target in $(cargo fuzz list); do
+            # New inputs go to the first directory, so the seeds in `fuzz/seeds` stay as they are
+            corpus="fuzz/corpus/$target"
+            mkdir -p "$corpus"
+            seeds=""
+            if [ -d "fuzz/seeds/$target" ]; then
+              seeds="fuzz/seeds/$target"
+            fi
+            if cargo fuzz run --target x86_64-unknown-linux-gnu "$target" "$corpus" $seeds -- -max_total_time=$FUZZ_SECONDS -max_len=4096 -rss_limit_mb=1024 -timeout=10 > fuzz.log 2>&1; then
+              echo "$target: $(grep -E '^Done [0-9]+ runs' fuzz.log | tail -1)"
+            else
+              echo "::error::$target failed"
+              # From the panic or the report of libFuzzer on, without the stack trace, which has
+              # no symbols; without either, e.g. for a build error, the end of the log
+              report=$(awk '/panicked at|ERROR: |ALARM: / { found = 1 } found' fuzz.log | grep -vE '^ +#[0-9]+ 0x' | head -n 100)
+              echo "${report:-$(tail -n 40 fuzz.log)}"
+              failed=1
+            fi
+          done
+          exit $failed
+
+      # The targets that give data from peers to the crypto backend, with the backends
+      # other than RustCrypto, which run code of their own on it
+      - name: Fuzz - MbedTLS and OpenSSL
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        run: |
+          failed=0
+          for backend in mbedtls openssl; do
+            for target in node sc; do
+              corpus="fuzz/corpus/$target"
+              mkdir -p "$corpus"
+              seeds=""
+              if [ -d "fuzz/seeds/$target" ]; then
+                seeds="fuzz/seeds/$target"
+              fi
+              if cargo fuzz run --target x86_64-unknown-linux-gnu --features "$backend" "$target" "$corpus" $seeds -- -max_total_time=$FUZZ_SECONDS -max_len=4096 -rss_limit_mb=1024 -timeout=10 > fuzz.log 2>&1; then
+                echo "$target with $backend: $(grep -E '^Done [0-9]+ runs' fuzz.log | tail -1)"
+              else
+                echo "::error::$target with $backend failed"
+                report=$(awk '/panicked at|ERROR: |ALARM: / { found = 1 } found' fuzz.log | grep -vE '^ +#[0-9]+ 0x' | head -n 100)
+                echo "${report:-$(tail -n 40 fuzz.log)}"
+                failed=1
+              fi
+            done
+          done
+          exit $failed
+
+      # `cargo +nightly fuzz run <target> <file>` reproduces a crash
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+      # Also when a target failed, as its corpus has the inputs found before the crash
+      - name: Save corpus
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
